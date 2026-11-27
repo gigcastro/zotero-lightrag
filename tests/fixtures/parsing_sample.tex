@@ -1,0 +1,86 @@
+% Source of parsing_sample.pdf, the page parsed by tests/test_parsing_quality.py.
+% Rebuild with:  pdflatex parsing_sample.tex   (the PDF is committed, tests do not need LaTeX)
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=1.8cm]{geometry}
+\usepackage{amsmath,amssymb,tikz,float}
+\newcommand{\R}{\mathtt{R}}
+\newcommand{\J}{\mathtt{J}}
+\newcommand{\bg}{\mathbf{b}^g}
+\begin{document}
+\title{A parsing sample: preintegration on manifold}
+\author{zotero-lightrag test fixture}
+\date{}
+\maketitle
+
+\section{Bias updates}
+Given the bias estimate at the time of preintegration and a small bias
+update, the preintegrated rotation measurement is corrected to first order as
+\begin{equation}
+\begin{aligned}
+\Delta\tilde{\R}_{ij}(\hat{\mathbf{b}}_i)
+ &= \prod_{k=i}^{j-1} \mathrm{Exp}\big((\tilde{\boldsymbol{\omega}}_k - (\bar{\mathbf{b}}_i^g + \delta\mathbf{b}_i^g))\Delta t\big) \\
+ &\simeq \prod_{k=i}^{j-1} \mathrm{Exp}\big((\tilde{\boldsymbol{\omega}}_k - \bar{\mathbf{b}}_i^g)\Delta t\big)\,
+   \mathrm{Exp}\big(-\J_r^k\,\delta\mathbf{b}_i^g\,\Delta t\big).
+\end{aligned}
+\end{equation}
+The right Jacobian of the rotation group relates additive increments in the
+tangent space to multiplicative increments on the manifold, and its inverse is
+\begin{equation}
+\J_r^{-1}(\boldsymbol{\phi}) = \mathbf{I} + \frac{1}{2}\boldsymbol{\phi}^{\wedge}
+ + \left(\frac{1}{\|\boldsymbol{\phi}\|^2}
+ - \frac{1+\cos(\|\boldsymbol{\phi}\|)}{2\|\boldsymbol{\phi}\|\sin(\|\boldsymbol{\phi}\|)}\right)(\boldsymbol{\phi}^{\wedge})^2 .
+\end{equation}
+
+\section{Factor graph}
+The estimation problem is represented as a pose graph, shown in
+Fig.~\ref{fig:graph}: nodes are robot poses and edges are relative
+measurements between them.
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95,pose/.style={circle,draw,thick,minimum size=7mm,inner sep=0pt}]
+\node[pose] (x1) at (0,0) {$x_1$};
+\node[pose] (x2) at (2,0.6) {$x_2$};
+\node[pose] (x3) at (4,0) {$x_3$};
+\node[pose] (x4) at (2.2,-1.6) {$x_4$};
+\draw[thick,->] (x1) -- node[above,sloped] {\scriptsize odometry} (x2);
+\draw[thick,->] (x2) -- node[above,sloped] {\scriptsize odometry} (x3);
+\draw[thick,->] (x3) -- node[below,sloped] {\scriptsize odometry} (x4);
+\draw[thick,dashed,->] (x4) -- node[below,sloped] {\scriptsize loop closure} (x1);
+\end{tikzpicture}
+\caption{\label{fig:graph}Pose graph with four robot poses, three odometry constraints and one loop closure.}
+\end{figure}
+
+\section{Residual errors}
+The rotation residual is retracted along the bias direction. Using the first
+order expansion of the exponential map and the adjoint property we obtain
+\begin{equation}
+\begin{aligned}
+&\mathbf{r}_{\Delta\R_{ij}}(\delta\mathbf{b}_i^g + \tilde{\delta}\mathbf{b}_i^g) \\
+&\quad= \mathrm{Log}\left(\left(\Delta\tilde{\R}_{ij}(\bar{\mathbf{b}}_i^g)\,
+   \mathrm{Exp}\left(\frac{\partial\Delta\bar{\R}_{ij}}{\partial\bg}
+   (\delta\mathbf{b}_i^g + \tilde{\delta}\mathbf{b}_i^g)\right)\right)^{\top}\R_i^{\top}\R_j\right) \\
+&\quad\simeq \mathrm{Log}\left(\left(\Delta\tilde{\R}_{ij}(\bar{\mathbf{b}}_i^g)\, E\,
+   \mathrm{Exp}\left(\J_r^b\frac{\partial\Delta\bar{\R}_{ij}}{\partial\bg}
+   \tilde{\delta}\mathbf{b}_i^g\right)\right)^{\top}\R_i^{\top}\R_j\right) \\
+&\quad= \mathrm{Log}\left(\mathrm{Exp}\left(-\J_r^b\frac{\partial\Delta\bar{\R}_{ij}}{\partial\bg}
+   \tilde{\delta}\mathbf{b}_i^g\right)
+   \left(\Delta\tilde{\R}_{ij}(\bar{\mathbf{b}}_i^g)\,E\right)^{\top}\R_i^{\top}\R_j\right) \\
+&\quad= \mathrm{Log}\left(\mathrm{Exp}\left(-\J_r^b\frac{\partial\Delta\bar{\R}_{ij}}{\partial\bg}
+   \tilde{\delta}\mathbf{b}_i^g\right)
+   \mathrm{Exp}\left(\mathbf{r}_{\Delta\R_{ij}}(\delta\mathbf{b}_i^g)\right)\right)
+\end{aligned}
+\end{equation}
+which is the form used to compute the Jacobians of the residual.
+
+\section{Rigid motions}
+The exponential map of the group of rigid motions sends a twist to a
+homogeneous transformation matrix,
+\begin{equation}
+\mathrm{Exp}:\ \mathbb{R}^6 \to SE(3);\quad
+\boldsymbol{\tau} = \begin{bmatrix}\boldsymbol{\rho}\\ \boldsymbol{\theta}\end{bmatrix}
+\mapsto \mathbf{T} =
+\begin{bmatrix}\mathrm{Exp}(\boldsymbol{\theta}) & \mathbf{V}(\boldsymbol{\theta})\,\boldsymbol{\rho}\\
+\mathbf{0} & 1\end{bmatrix}.
+\end{equation}
+
+\end{document}

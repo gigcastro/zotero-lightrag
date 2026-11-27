@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "zotero-lightrag"
+version = "0.1.0"
+description = "Build and operate a LightRAG knowledge graph from a Zotero library"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "lightrag-hku[api]>=1.5.8,<2",
+    "fastmcp>=4,<5",
+    "httpx>=0.28",
+    "python-dotenv>=1.0",
+    "rich>=13",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+zotrag = "zotero_lightrag.cli:run"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zotero_lightrag"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
