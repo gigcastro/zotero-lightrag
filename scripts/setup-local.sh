@@ -166,10 +166,12 @@ if (( DO_EMBEDDING )); then
   if [[ "$EMBEDDING_MODEL" == "$DEFAULT_EMBEDDING_MODEL" && "$dim" == "$DEFAULT_EMBEDDING_DIM" && "$limit" == "$DEFAULT_EMBEDDING_CONTEXT" ]]; then
     # The profile's own values: leave nothing behind from another model.
     "$ZOTRAG" config set --unset EMBEDDING_MODEL --unset EMBEDDING_DIM \
-      --unset EMBEDDING_TOKEN_LIMIT --unset OLLAMA_EMBEDDING_NUM_CTX >/dev/null
+      --unset EMBEDDING_TOKEN_LIMIT --unset OLLAMA_EMBEDDING_NUM_CTX \
+      --unset OLLAMA_EMBEDDING_NUM_BATCH >/dev/null
   else
     "$ZOTRAG" config set "EMBEDDING_MODEL=$EMBEDDING_MODEL" "EMBEDDING_DIM=$dim" \
-      "EMBEDDING_TOKEN_LIMIT=$limit" "OLLAMA_EMBEDDING_NUM_CTX=$limit" >/dev/null
+      "EMBEDDING_TOKEN_LIMIT=$limit" "OLLAMA_EMBEDDING_NUM_CTX=$limit" \
+      "OLLAMA_EMBEDDING_NUM_BATCH=$limit" >/dev/null
   fi
   [[ "$OLLAMA_HOST_URL" == "http://localhost:11434" ]] || "$ZOTRAG" config set "EMBEDDING_BINDING_HOST=$OLLAMA_HOST_URL" >/dev/null
   echo "Embeddings: ollama / $EMBEDDING_MODEL (dimension $dim, up to $limit tokens per chunk)"
