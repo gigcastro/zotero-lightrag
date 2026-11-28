@@ -188,15 +188,39 @@ def config_use(
     changes = {k: v for k, v in {"llm": llm, "embedding": embedding, "parser": parser}.items() if v}
     if not changes:
         raise ConfigError("Nothing to change: pass --llm, --embedding and/or --parser.")
-    old_embedding = cfg.lightrag_env().get("EMBEDDING_MODEL")
     cfgmod.set_profiles(cfg, changes)
-    cfg.render_env()
     out.print(f"Profiles now: {cfg.profiles}")
-    if old_embedding != cfg.lightrag_env().get("EMBEDDING_MODEL") and (cfg.home / "rag_storage").exists():
-        out.print(
-            "[yellow]The embedding model changed.[/yellow] Existing vectors are unusable until you stop"
-            " the server and run `lightrag-rebuild-vdb` in the instance directory (re-embeds everything)."
-        )
+    _after_change(cfg)
+
+
+@config_app.command("set")
+def config_set(
+    values: Annotated[list[str], typer.Argument(help="KEY=VALUE pairs.", show_default=False)] = [],
+    unset: Annotated[list[str], typer.Option(help="Remove KEY from [env] (repeatable).")] = [],
+):
+    """Set LightRAG settings in [env] of config.toml, e.g. `zotrag config set MAX_GLEANING=0`."""
+    cfg = _cfg()
+    changes: dict[str, str | None] = {**_pairs(values), **{key: None for key in unset}}
+    if not changes:
+        raise ConfigError("Nothing to change: pass KEY=VALUE and/or --unset KEY.")
+    cfgmod.set_env(cfg, changes)
+    for key, value in changes.items():
+        out.print(f"  {key} = {value}" if value is not None else f"  {key} removed", highlight=False)
+    _after_change(cfg)
+
+
+_REBUILD = (
+    "With the server stopped, run in the instance directory either `lightrag-rebuild-vdb` (keeps the graph,"
+    " re-embeds everything with the new model) or, if nothing worth keeping is ingested,"
+    " `lightrag-clear-storage`."
+)
+
+
+def _after_change(cfg: Config) -> None:
+    """Regenerate .env and say what the change still needs."""
+    cfg.render_env()
+    if reason := cfgmod.embedding_mismatch(cfg):
+        out.print(f"[yellow]Embedding model changed:[/yellow] {reason}. LightRAG will refuse to start. {_REBUILD}")
     if missing := cfg.missing_required():
         out.print(f"[yellow]Still required:[/yellow] {', '.join(missing)}")
     out.print("Restart the server to apply: `zotrag server restart`.")
@@ -231,6 +255,16 @@ def doctor():
         check("profiles", not missing, f"missing: {', '.join(missing)}" if missing else str(cfg.profiles))
     except ConfigError as exc:
         check("profiles", False, str(exc))
+    if refs := cfg.ant_references():
+        try:
+            _, expires = cfg.resolve_ant_credentials()
+            left = f", token valid {(expires - time.time()) / 3600:.1f}h" if expires else ""
+            profiles = sorted({p or "active" for p in refs.values()})
+            check("ant login", True, f"{', '.join(refs)} from ant profile {', '.join(profiles)}{left}")
+        except ConfigError as exc:
+            check("ant login", False, str(exc))
+    if reason := cfgmod.embedding_mismatch(cfg):
+        check("embedding baseline", False, f"{reason}. {_REBUILD}")
     env = cfg.lightrag_env()
     if "mineru" in env.get("LIGHTRAG_PARSER", "") and env.get("MINERU_API_MODE") == "local":
         endpoint = env.get("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
@@ -248,6 +282,13 @@ def doctor():
             True,
             f"{cfg.base_url} llm={conf.get('llm_model')} embedding={conf.get('embedding_model')}",
         )
+        if (expires := lightrag.token_expires(cfg)) is not None:
+            hours = (expires - time.time()) / 3600
+            check(
+                "server token",
+                hours > 0,
+                f"expires in {hours:.1f}h" if hours > 0 else "expired: `zotrag server restart` (or `zotrag retry`)",
+            )
     else:
         check("server", lightrag.server_pid(cfg) is None, "not running (`zotrag server start`)")
     raise typer.Exit(0 if ok else 1)
@@ -380,6 +421,14 @@ _ACCOUNT_HINT = (
 )
 
 
+def _renew(cfg: Config, client: Client) -> bool:
+    """Restart an idle server whose `ant` access token is about to expire."""
+    if lightrag.renew_credentials(cfg, client):
+        out.log("Renewed the Anthropic access token from the `ant` login (server restarted).")
+        return True
+    return False
+
+
 def _report(result: syncmod.SyncResult, dry_run: bool) -> None:
     verb = "would upload" if dry_run else "uploaded"
     for attachment in result.uploaded:
@@ -419,6 +468,7 @@ def sync(
     client = None if (dry_run or mark_skipped) else Client(cfg)
     if client:
         client.health()  # fail early when the server is down
+        _renew(cfg, client)
     cap = None if all_ else (limit if limit is not None else cfg.sync_limit)
     result = syncmod.sync(cfg, state, client, cap, collection, dry_run, mark_skipped, item)
     _report(result, dry_run)
@@ -458,6 +508,8 @@ def watch(
                 out.log("paused")
             elif syncmod.busy(client):
                 out.log(f"LightRAG still processing ({client.active_documents()} documents queued or running)")
+            elif _renew(cfg, client):
+                pass  # failed documents and new ones are handled next cycle, with the new token
             elif failed := syncmod.retryable_failures(state, client):
                 # The provider is refusing calls: finish these before adding more.
                 client.reprocess_failed()
@@ -491,7 +543,9 @@ def resume():
     """Lift the pause and re-queue interrupted or failed documents."""
     cfg = _cfg()
     cfg.pause_file.unlink(missing_ok=True)
-    out.print(f"Resumed. {Client(cfg).reprocess_failed().get('message', '')}")
+    client = Client(cfg)
+    _renew(cfg, client)
+    out.print(f"Resumed. {client.reprocess_failed().get('message', '')}")
 
 
 @app.command()
@@ -520,6 +574,7 @@ def retry(
     cfg = _cfg()
     client = Client(cfg)
     if not wait:
+        _renew(cfg, client)
         out.print(client.reprocess_failed().get("message", ""))
         return
     state = State(cfg.state_file)
@@ -543,6 +598,7 @@ def retry(
             if cfg.pause_file.exists():
                 out.log("Ingestion is paused (`zotrag resume`); stopping.")
                 return
+            _renew(cfg, client)
             client.reprocess_failed()
             out.log(f"round {round_}/{rounds}: re-queued {len(failed)} documents")
             time.sleep(interval)  # let LightRAG pick them up before polling again

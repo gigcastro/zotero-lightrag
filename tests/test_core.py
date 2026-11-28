@@ -149,9 +149,67 @@ def test_switching_profiles(cfg):
     env = reloaded.lightrag_env()
     assert env["LLM_BINDING"] == "openai" and env["EMBEDDING_MODEL"] == "gemini-embedding-001"
     assert "mineru" in env["LIGHTRAG_PARSER"] and reloaded.env == {"GOOGLE_CLOUD_PROJECT": "demo"}
-    assert reloaded.missing_required() == ["LLM_BINDING_API_KEY"]
+    # The claude profile takes its key from the `ant` CLI login by default.
+    assert env["LLM_BINDING_API_KEY"] == "ant:" and reloaded.missing_required() == []
+    assert reloaded.ant_references() == {"LLM_BINDING_API_KEY": ""}
     with pytest.raises(ConfigError):
         cfgmod.set_profiles(cfg, {"llm": "does-not-exist"})
+
+
+def test_ant_credentials(cfg, monkeypatch):
+    calls = []
+
+    def fake_token(profile=""):
+        calls.append(profile)
+        return f"tok-{profile or 'active'}", {"": 2000.0, "work": 1000.0}[profile]
+
+    monkeypatch.setattr(cfgmod, "ant_access_token", fake_token)
+    assert cfg.resolve_ant_credentials() == ({}, None)  # no `ant:` setting, no call
+    cfg.env.update(LLM_BINDING_API_KEY="ant:", VLM_LLM_BINDING_API_KEY="ant:", EMBEDDING_BINDING_API_KEY="ant:work")
+    resolved, expires = cfg.resolve_ant_credentials()
+    assert resolved == {
+        "LLM_BINDING_API_KEY": "tok-active",
+        "VLM_LLM_BINDING_API_KEY": "tok-active",
+        "EMBEDDING_BINDING_API_KEY": "tok-work",
+    }
+    assert expires == 1000.0 and sorted(calls) == ["", "work"]  # one call per ant profile
+    # The reference, not the token, is what lands in the generated .env.
+    assert "tok-" not in cfg.render_env().read_text()
+    # A literal key in secrets.env replaces the profile's reference.
+    del cfg.env["LLM_BINDING_API_KEY"]
+    cfgmod.set_profiles(cfg, {"llm": "claude"})
+    assert cfg.ant_references()["LLM_BINDING_API_KEY"] == ""
+    cfg.secrets_file.write_text("LLM_BINDING_API_KEY=sk-ant-api-test\n")
+    assert "LLM_BINDING_API_KEY" not in cfg.ant_references()
+
+
+def test_token_renewal(cfg, monkeypatch):
+    import time
+
+    from zotero_lightrag import lightrag
+
+    restarts, active, fresh = [], [0], [None]
+    monkeypatch.setattr(lightrag, "server_pid", lambda cfg: 123)
+    monkeypatch.setattr(lightrag, "stop_server", lambda cfg: restarts.append("stop"))
+    monkeypatch.setattr(lightrag, "start_server", lambda cfg: restarts.append("start"))
+    monkeypatch.setattr(Config, "resolve_ant_credentials", lambda self: ({}, fresh[0]))
+    client = type("FakeClient", (), {"active_documents": lambda self: active[0]})()
+
+    assert not lightrag.renew_credentials(cfg, client)  # no ant token: nothing to renew
+    now = int(time.time())
+    cfg.token_expiry_file.write_text(str(now + 8 * 3600))
+    assert not lightrag.renew_credentials(cfg, client)  # far from expiry
+    cfg.token_expiry_file.write_text(str(now + 600))
+    fresh[0] = now + 600
+    assert not lightrag.renew_credentials(cfg, client)  # ant has no newer token yet
+    fresh[0] = now + 8 * 3600
+    active[0] = 3
+    assert not lightrag.renew_credentials(cfg, client)  # busy: never interrupt the pipeline
+    active[0] = 0
+    assert lightrag.renew_credentials(cfg, client) and restarts == ["stop", "start"]
+    cfg.token_expiry_file.write_text(str(now - 60))
+    fresh[0] = now - 60
+    assert lightrag.renew_credentials(cfg, client)  # expired: restart regardless
 
 
 def test_every_builtin_profile_parses(cfg):
@@ -472,3 +530,88 @@ def test_backup_restores_a_working_instance_in_another_directory(cfg, zotero_dir
 
     again = CliRunner().invoke(cli.app, ["--home", str(other), "restore", str(archive)])
     assert again.exit_code != 0 and "not empty" in str(again.exception)
+
+
+def test_config_set(cfg):
+    before = cfg.config_file.read_text()
+    cfgmod.set_env(cfg, {"MAX_GLEANING": "0", "EXTRACT_LLM_MODEL": "qwen3:14b", "GOOGLE_CLOUD_PROJECT": "other"})
+    reloaded = Config.load(cfg.home)
+    assert reloaded.env == {"GOOGLE_CLOUD_PROJECT": "other", "MAX_GLEANING": "0", "EXTRACT_LLM_MODEL": "qwen3:14b"}
+    assert reloaded.lightrag_env()["MAX_GLEANING"] == "0" and cfg.env == reloaded.env
+    text = cfg.config_file.read_text()
+    assert text.count("GOOGLE_CLOUD_PROJECT") == 1  # replaced in place, not appended
+    # Comments and the other tables survive.
+    assert [l for l in before.splitlines() if l.startswith("#")] == [l for l in text.splitlines() if l.startswith("#")]
+    assert reloaded.profiles == cfg.profiles and reloaded.sync_limit == cfg.sync_limit
+    # Values that need quoting, and removal (of a missing key too).
+    cfgmod.set_env(cfg, {"WEBUI_TITLE": 'My "graph" \\ notes', "MAX_GLEANING": None, "NOT_THERE": None})
+    reloaded = Config.load(cfg.home)
+    assert reloaded.env["WEBUI_TITLE"] == 'My "graph" \\ notes' and "MAX_GLEANING" not in reloaded.env
+    with pytest.raises(ConfigError):
+        cfgmod.set_env(cfg, {"BAD KEY": "1"})
+
+
+def test_embedding_mismatch(cfg):
+    import json
+
+    assert cfgmod.embedding_mismatch(cfg) is None  # nothing recorded yet
+    storage = cfg.home / "rag_storage"
+    storage.mkdir()
+    rows = {
+        f"$default/embedding/{target}": {"value": {"model": "gemini-embedding-001", "dim": 1536, "origin": "empty"}}
+        for target in cfgmod.EMBEDDING_TARGETS
+    }
+    (storage / "kv_workspace_config.json").write_text(json.dumps(rows))
+    assert cfgmod.embedding_mismatch(cfg) is None  # what the gemini-vertex profile configures
+    cfgmod.set_env(cfg, {"EMBEDDING_DIM": "768"})
+    assert "dim 1536" in cfgmod.embedding_mismatch(cfg)
+    cfgmod.set_env(cfg, {"EMBEDDING_DIM": None})
+    cfgmod.set_profiles(cfg, {"embedding": "ollama"})
+    assert "gemini-embedding-001" in cfgmod.embedding_mismatch(cfg) and "bge-m3" in cfgmod.embedding_mismatch(cfg)
+
+
+# ---------------------------------------------------- server.py wrapper
+
+
+def test_json_object_rejected_by_the_endpoint_is_retried_without_it(monkeypatch):
+    import asyncio
+
+    from zotero_lightrag import server
+
+    monkeypatch.setattr(server, "_refused", set())
+
+    class Rejected(Exception):
+        status_code = 400
+
+        def __str__(self):
+            return "Error code: 400 - response_format.type: Input should be 'json_schema'"
+
+    calls = []
+
+    async def complete(model, prompt, **kwargs):
+        calls.append(kwargs)
+        if kwargs.get("base_url") == "https://strict" and "response_format" in kwargs:
+            raise Rejected()
+        if prompt == "broken":
+            raise ValueError("something else")
+        return "{}"
+
+    wrapped = server.tolerate_json_object_rejection(complete)
+    json_object = {"type": "json_object"}
+
+    def ask(prompt="p", **kwargs):
+        calls.clear()
+        return asyncio.run(wrapped("model", prompt, **kwargs))
+
+    # Rejected once, repeated without the constraint; other arguments are kept.
+    assert ask(base_url="https://strict", response_format=json_object, image_inputs=["img"]) == "{}"
+    assert [("response_format" in c, c["image_inputs"]) for c in calls] == [(True, ["img"]), (False, ["img"])]
+    # From then on that host is not asked again.
+    ask(base_url="https://strict", response_format=json_object)
+    assert calls == [{"base_url": "https://strict"}]
+    # A host that accepts json_object keeps getting it.
+    ask(base_url="https://lenient", response_format=json_object)
+    assert calls == [{"base_url": "https://lenient", "response_format": json_object}]
+    # Any other failure is not swallowed.
+    with pytest.raises(ValueError):
+        ask("broken", base_url="https://lenient", response_format=json_object)

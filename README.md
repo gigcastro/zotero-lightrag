@@ -27,6 +27,10 @@ python3 -m venv .venv
 .venv/bin/pip install -e .        # installs lightrag-hku[api], fastmcp and the `zotrag` CLI
 ```
 
+Keep `pip` in the environment: LightRAG installs some provider packages
+(e.g. `ollama`) on first use with `python -m pip`. With uv, create it with
+`uv venv --seed`.
+
 ## Quick start
 
 ```bash
@@ -76,7 +80,7 @@ temporary directory before being queried, so it also works while Zotero is open.
 | `zotrag query "..."` | Quick question from the terminal (`--mode local\|global\|hybrid\|naive\|mix`). |
 | `zotrag collections` | List Zotero collections. |
 | `zotrag ui` | Open the WebUI. |
-| `zotrag config show\|render\|profiles\|use` | Inspect and change the configuration. |
+| `zotrag config show\|render\|profiles\|use\|set` | Inspect and change the configuration (`config set KEY=VALUE`, `--unset KEY` edit `[env]`). |
 | `zotrag mcp serve\|install\|config` | MCP access, see below. |
 
 ### Which documents are ingested
@@ -174,7 +178,8 @@ zotrag server restart             # apply
 
 Every key in a profile is an ordinary LightRAG setting, so LightRAG's
 `env.example` and docs apply directly. To change one value (a model name, a
-concurrency limit) put it under `[env]` in `config.toml`; to add a provider,
+concurrency limit) put it under `[env]` in `config.toml`, by hand or with
+`zotrag config set KEY=VALUE`; to add a provider,
 drop a file in `<instance>/profiles/<kind>/<name>.env`. A `# required: KEY`
 comment in a profile makes `doctor` and `server start` insist on that key; put
 secrets in `secrets.env`.
@@ -196,6 +201,77 @@ Cost controls worth knowing (all LightRAG settings, set under `[env]`):
 `MAX_GLEANING = "0"` (turns gleaning off),
 `MAX_ASYNC_LLM` / `MAX_PARALLEL_INSERT` (concurrency), and role overrides such
 as `QUERY_LLM_MODEL` or `KEYWORD_LLM_MODEL` to use a cheaper model for one role.
+
+### Claude with your `ant` CLI login
+
+The `claude` profile runs every LLM role (extraction, keywords, answers and
+figure analysis, i.e. the VLM) on `claude-opus-5-5`. `lightrag-server` has no
+native Anthropic binding (LightRAG ships `lightrag/llm/anthropic.py`, but
+`LLM_BINDING` cannot select it), so the profile uses the `openai` binding
+against Anthropic's OpenAI-compatible endpoint. Chat, images and
+`reasoning_effort` work there. JSON mode (`response_format: json_object`) is
+rejected with HTTP 400. The profile turns it off where LightRAG has a setting
+(entity and keyword extraction). The analysis of figures, tables and equations
+requests it unconditionally, so zotrag starts the server through
+`zotero_lightrag/server.py`, which repeats a request rejected for that reason
+without the constraint and stops sending it to that host (one warning in
+`zotrag server logs` per server start). The prompts ask for JSON anyway.
+
+No API key is needed: `LLM_BINDING_API_KEY=ant:` makes zotrag fetch an access
+token from the `ant` CLI login (`ant auth login`; `ant:<name>` picks a named
+ant profile) each time it starts the server. Usage is billed to that login's
+organization and workspace. The token reaches the server process through its
+environment only; `.env` keeps the `ant:` reference.
+
+```bash
+ant auth login                     # once
+zotrag config use --llm claude
+zotrag doctor                      # "ant login ... token valid 7.8h"
+zotrag server restart
+```
+
+Access tokens last a few hours. `sync`, `watch`, `retry` and `resume` restart
+an idle server when its token has less than two hours left. A batch still
+running when the token expires fails with HTTP 401; the next `retry` or
+`watch` cycle renews the token and re-queues those documents from the LLM
+cache. For unattended servers, prefer an API key: `LLM_BINDING_API_KEY=sk-ant-api...`
+in `secrets.env` overrides the `ant:` reference.
+
+Anthropic has no embedding model, so pick any `embedding` profile alongside.
+
+### Local models with Ollama
+
+`scripts/setup-local.sh` pulls Ollama models and points the instance at them.
+Say which part to make local; with no argument it does `--llm --embedding`.
+
+| Argument | Effect |
+| --- | --- |
+| `--embedding` | Embeddings on Ollama (`bge-m3` by default). |
+| `--extraction` | Only entity/relation extraction on Ollama, which is most of the LLM calls. Keywords, answers and figure analysis stay on the current `llm` profile. |
+| `--llm` | Every LLM role on Ollama. |
+| `--embedding-model NAME` | Another Ollama embedding model. Its dimension and context length are read from Ollama and written to `[env]`. |
+| `--llm-model NAME` | The model for `--llm` / `--extraction` (default `qwen3:30b`, ~19 GB). |
+| `--no-pull` | The models are already pulled. |
+
+```bash
+scripts/setup-local.sh --embedding                              # e.g. Claude for the LLM, local vectors
+scripts/setup-local.sh --embedding --embedding-model qwen3-embedding:0.6b
+scripts/setup-local.sh --extraction --llm-model qwen3:14b       # local extraction, hosted answers
+zotrag server restart
+```
+
+Choose the embedding model before the first `zotrag server start`. LightRAG
+records the model and dimension the vector stores were created with, even
+while they are empty, and refuses to start under another one. The script ends
+with `zotrag doctor`, which reports that case and the two ways out:
+`lightrag-rebuild-vdb` (keeps the graph, re-embeds everything) or
+`lightrag-clear-storage` (when nothing worth keeping is ingested), both run in
+the instance directory with the server stopped.
+
+A local extraction model, the embedding model and MinerU's own vision model
+share one GPU. `qwen3:30b` alone takes about 19 GB, so on a 24 GB card it may
+not leave room for MinerU: pick a smaller `--llm-model` when the parser
+profile is `mineru-local`, and watch `nvidia-smi` during the first documents.
 
 ### Fully local setup
 
@@ -334,6 +410,7 @@ src/zotero_lightrag/
   sync.py       find new attachments, upload them
   backup.py     instance <-> one .tar.gz, for another machine
   lightrag.py   server process control + REST client
+  server.py     lightrag-server entry point + JSON-mode compatibility fix
   mcp.py        OpenAPI -> MCP tools, client registration
   cli.py        the `zotrag` command
   profiles/     provider / parser .env fragments

@@ -19,8 +19,11 @@ embedding provider, parser), so switching provider is a one-word change.
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
+import shutil
+import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from importlib import resources
@@ -136,6 +139,45 @@ class ConfigError(Exception):
     pass
 
 
+# ------------------------------------------------------- ant credentials
+#
+# A setting whose value is ``ant:`` (or ``ant:<profile>``) is not a secret but
+# a reference to a login of the Anthropic CLI (`ant auth login`). Its OAuth
+# access token is short-lived (hours), so it is fetched when the server
+# starts, handed to the server process through its environment (which wins
+# over .env) and never written to disk.
+
+ANT_PREFIX = "ant:"
+
+
+def ant_access_token(profile: str = "") -> tuple[str, float | None]:
+    """(access token, expiry as a Unix time or None) of an `ant` CLI login.
+
+    ``ant auth print-credentials`` refreshes the token when it is expired or
+    close to it, so the token returned is good for most of its lifetime.
+    """
+    ant = shutil.which("ant")
+    if not ant:
+        raise ConfigError("The `ant` CLI is not installed; it is needed for settings with the value `ant:`.")
+    cmd = [ant, "auth", "print-credentials"] + (["--profile", profile] if profile else [])
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigError("`ant auth print-credentials` did not answer within 60s.") from exc
+    try:
+        data = json.loads(done.stdout) if done.returncode == 0 else {}
+    except ValueError:
+        data = {}
+    token = data.get("access_token") or data.get("api_key")
+    if not token:
+        detail = done.stderr.strip().splitlines()[-1] if done.stderr.strip() else "no credentials"
+        raise ConfigError(
+            f"No `ant` credentials for profile '{profile or 'active'}' ({detail}). Run `ant auth login`."
+        )
+    expires = data.get("expires_at")
+    return token, float(expires) if expires else None
+
+
 # ----------------------------------------------------------------- config
 
 
@@ -180,6 +222,11 @@ class Config:
     def pause_file(self) -> Path:
         return self.home / "paused"
 
+    @property
+    def token_expiry_file(self) -> Path:
+        """When the `ant` access token the running server holds expires."""
+        return self.home / "server.token-expires"
+
     # -- load
     @classmethod
     def load(cls, home: Path | None = None) -> "Config":
@@ -222,6 +269,27 @@ class Config:
         merged.setdefault("WORKING_DIR", str(self.home / "rag_storage"))
         merged.setdefault("LOG_DIR", str(self.home))
         return merged
+
+    def ant_references(self) -> dict[str, str]:
+        """Settings that take their value from an `ant` login: key -> ant profile ('' = active)."""
+        return {
+            key: value[len(ANT_PREFIX) :].strip()
+            for key, value in self.lightrag_env().items()
+            if value.startswith(ANT_PREFIX)
+        }
+
+    def resolve_ant_credentials(self) -> tuple[dict[str, str], float | None]:
+        """Fetch the `ant` tokens: (key -> token, earliest expiry or None)."""
+        resolved: dict[str, str] = {}
+        expiries: list[float] = []
+        tokens: dict[str, tuple[str, float | None]] = {}
+        for key, profile in self.ant_references().items():
+            if profile not in tokens:
+                tokens[profile] = ant_access_token(profile)
+            resolved[key], expires = tokens[profile]
+            if expires:
+                expiries.append(expires)
+        return resolved, min(expiries) if expiries else None
 
     def missing_required(self) -> list[str]:
         env = self.lightrag_env()
@@ -295,6 +363,82 @@ def set_zotero_dir(home: Path, zotero_dir: Path) -> None:
     if not count:
         raise ConfigError(f"No `data_dir = ...` line under [zotero] in {path}")
     path.write_text(text)
+
+
+def set_env(cfg: Config, changes: dict[str, str | None]) -> None:
+    """Set (or, with a None value, remove) keys of ``[env]`` in config.toml,
+    keeping comments and the rest of the file untouched."""
+    lines = cfg.config_file.read_text().splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip() == "[env]"), None)
+    if start is None:
+        lines += ["", "[env]"]
+        start = len(lines) - 1
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+    for key, value in changes.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ConfigError(f"Not a setting name: '{key}'")
+        pattern = re.compile(rf'^\s*"?{key}"?\s*=')
+        found = next((i for i in range(start + 1, end) if pattern.match(lines[i])), None)
+        if value is None:
+            if found is not None:
+                del lines[found]
+                end -= 1
+            cfg.env.pop(key, None)
+            continue
+        line = f"{key} = {json.dumps(value)}"  # a JSON string is a valid TOML basic string
+        if found is not None:
+            lines[found] = line
+        else:
+            pos = end
+            while pos > start + 1 and not lines[pos - 1].strip():
+                pos -= 1
+            lines.insert(pos, line)
+            end += 1
+        cfg.env[key] = value
+    text = "\n".join(lines) + "\n"
+    tomllib.loads(text)  # never write an unreadable file
+    cfg.config_file.write_text(text)
+
+
+# ------------------------------------------------------ embedding baseline
+#
+# LightRAG records, per vector store, the embedding model and dimension it was
+# first started with -- even while the store is still empty -- and refuses to
+# start under another one until `lightrag-rebuild-vdb` has re-embedded it.
+
+EMBEDDING_TARGETS = ("entities", "relationships", "chunks")
+
+
+def embedding_baseline(cfg: Config) -> dict[str, tuple[str, int | None]]:
+    """Recorded (model, dim) per vector store of the default workspace, if any."""
+    path = Path(cfg.lightrag_env()["WORKING_DIR"]) / "kv_workspace_config.json"
+    try:
+        rows = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    found = {}
+    for target in EMBEDDING_TARGETS:
+        value = (rows.get(f"$default/embedding/{target}") or {}).get("value") or {}
+        if value.get("model"):
+            found[target] = (value["model"], value.get("dim"))
+    return found
+
+
+def embedding_mismatch(cfg: Config) -> str | None:
+    """Why LightRAG would refuse to start with the configured embeddings, or None."""
+    env = cfg.lightrag_env()
+    model = env.get("EMBEDDING_MODEL", "")
+    try:
+        dim = int(env["EMBEDDING_DIM"]) if env.get("EMBEDDING_DIM") else None
+    except ValueError:
+        dim = None
+    for target, (recorded_model, recorded_dim) in embedding_baseline(cfg).items():
+        if recorded_model != model or (dim and recorded_dim and dim != recorded_dim):
+            return (
+                f"the graph's vectors ({target}) were made with {recorded_model} (dim {recorded_dim}), "
+                f"the configuration says {model} (dim {dim})"
+            )
+    return None
 
 
 def set_profiles(cfg: Config, changes: dict[str, str]) -> None:
