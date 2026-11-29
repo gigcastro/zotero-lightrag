@@ -81,7 +81,7 @@ temporary directory before being queried, so it also works while Zotero is open.
 | `zotrag collections` | List Zotero collections. |
 | `zotrag ui` | Open the WebUI. |
 | `zotrag config show\|render\|profiles\|use\|set` | Inspect and change the configuration (`config set KEY=VALUE`, `--unset KEY` edit `[env]`). |
-| `zotrag mcp serve\|install\|config` | MCP access, see below. |
+| `zotrag mcp serve\|install\|install-skill\|config` | MCP access, see below. |
 
 ### Which documents are ingested
 
@@ -160,7 +160,7 @@ settings. Here that file is generated from *profiles*: small `.env` fragments,
 one per concern, layered in this order (later wins):
 
 ```
-base  ->  llm/<name>  ->  embedding/<name>  ->  parser/<name>  ->  secrets.env  ->  config.toml [env]
+base -> llm/<name> -> embedding/<name> -> parser/<name> -> rerank/<name> -> secrets.env -> config.toml [env]
 ```
 
 ```bash
@@ -175,6 +175,7 @@ zotrag server restart             # apply
 | `llm` | `gemini-vertex` (ADC, no key), `gemini-api`, `claude`, `openai` (any OpenAI-compatible API), `ollama` |
 | `embedding` | `gemini-vertex`, `gemini-api`, `openai`, `ollama` |
 | `parser` | `legacy` (built-in text extraction), `mineru-local`, `mineru-cloud` |
+| `rerank` | `none` (default), `llama-cpp` (local, see [Reranking](#reranking)) |
 
 Every key in a profile is an ordinary LightRAG setting, so LightRAG's
 `env.example` and docs apply directly. To change one value (a model name, a
@@ -230,12 +231,17 @@ zotrag doctor                      # "ant login ... token valid 7.8h"
 zotrag server restart
 ```
 
-Access tokens last a few hours. `sync`, `watch`, `retry` and `resume` restart
-an idle server when its token has less than two hours left. A batch still
-running when the token expires fails with HTTP 401; the next `retry` or
-`watch` cycle renews the token and re-queues those documents from the LLM
-cache. For unattended servers, prefer an API key: `LLM_BINDING_API_KEY=sk-ant-api...`
-in `secrets.env` overrides the `ant:` reference.
+Access tokens last a few hours. The server renews its own: shortly before
+expiry, or when the API answers HTTP 401, it asks `ant auth print-credentials`
+for a new token (the login's refresh token makes that non-interactive) and
+uses it from the next LLM call on, without restarting. This covers every way
+the server is used: MCP clients, the WebUI and `zotrag sync`/`watch`. Only
+when the login itself has lapsed does a person have to act: run
+`ant auth login`, and the server picks it up by itself, again without a
+restart. Errors then say so in `zotrag server logs`, and MCP tools return
+that cause instead of a bare HTTP 500. For unattended servers, prefer an API
+key: `LLM_BINDING_API_KEY=sk-ant-api...` in `secrets.env` overrides the `ant:`
+reference.
 
 Anthropic has no embedding model, so pick any `embedding` profile alongside.
 
@@ -324,6 +330,48 @@ whenever the MinerU service is running.
 LightRAG 1.5.x speaks the task API of MinerU **3.x**; MinerU 4 renamed those
 routes, which is why the setup script pins `<4`.
 
+### Reranking
+
+After retrieval LightRAG has a hundred or more candidate chunks and keeps the
+best ones for the context. Without a reranker "best" means closest embedding.
+A reranker is a cross-encoder: it reads the question *together with* each
+chunk and scores how relevant the chunk is, which ranks noticeably better. It
+is its own kind of model, neither the extraction LLM nor the one asking the
+question, and LightRAG talks to it through a rerank API (Cohere, Jina or
+Aliyun style).
+
+`scripts/setup-reranker.sh` runs one locally: `bge-reranker-v2-m3` (the
+reranker made to go with `bge-m3`, multilingual, ~600 MB) served by llama.cpp's
+`llama-server --reranking`, whose `/v1/rerank` endpoint is Cohere-compatible.
+Ollama has no rerank API. The script downloads a pinned prebuilt llama.cpp:
+the Vulkan build when an NVIDIA GPU is present (it uses the GPU through the
+driver, no CUDA toolkit needed), the CPU build otherwise
+(`LLAMA_CPP_VARIANT=vulkan` for AMD/Intel GPUs). Elsewhere, install llama.cpp
+yourself (e.g. `brew install llama.cpp`) and pass
+`LLAMA_SERVER=$(command -v llama-server)`.
+
+```bash
+scripts/setup-reranker.sh install  # llama.cpp + model, in ~/.local/share/zotero-lightrag-reranker
+scripts/setup-reranker.sh start    # llama-server on 127.0.0.1:8012
+scripts/setup-reranker.sh check    # rerank two sentences: the relevant one must score higher
+zotrag config use --rerank llama-cpp
+zotrag server restart
+zotrag doctor                      # "reranker ... ok"
+```
+
+`zotrag config use --rerank none` switches it off again (and stops LightRAG
+warning on every query that no reranker is configured). With the reranker on,
+queries rerank unless they pass `enable_rerank: false`.
+
+Reranking has a price per query, and it needs a GPU. LightRAG typically hands
+the reranker ~150 candidate chunks, about 130k tokens. On an RTX 3090 with the
+Vulkan build that takes ~5 s (more parallel slots, larger batches or the FP16
+model change it by under 5%: the GPU is compute-bound), against ~0.7 s for a
+query without reranking. On a CPU it exceeds LightRAG's 60 s rerank limit, and
+LightRAG falls back to the unreranked order. The number of candidates follows
+`RELATED_CHUNK_NUMBER` (chunks per entity or relation, default 5). To use a
+CUDA build instead, point the script at it with `LLAMA_SERVER=`.
+
 ## Moving an instance to another machine
 
 ```bash
@@ -381,6 +429,19 @@ zotrag mcp install --client claude-desktop
 zotrag mcp config                           # print the JSON for any other client
 ```
 
+The registration names the `zotrag` executable by its absolute path, so a
+user-scope server works from any project without this repository being open.
+To stop depending on this checkout's `.venv`, install zotrag as a user tool
+first and register from there:
+
+```bash
+uv tool install -e /path/to/zotero-lightrag     # ~/.local/bin/zotrag, own environment; -e follows the checkout
+zotrag mcp install --scope user
+```
+
+Claude Code loads newly registered servers when it starts: restart it (or run
+`/mcp`) after installing.
+
 Read-only tools exposed by default:
 
 | Tool | LightRAG endpoint |
@@ -394,6 +455,48 @@ Read-only tools exposed by default:
 `--write` (on `serve` and `install`) additionally exposes the endpoints that
 edit entities and relations and manage documents. `zotrag mcp serve --http 8765`
 serves streamable HTTP instead of stdio.
+
+### How clients should query
+
+The server sends MCP clients usage instructions (`INSTRUCTIONS` in
+`src/zotero_lightrag/mcp.py`). The main recommendation: call
+`retrieve_context` with `mode: "mix"` and pass `ll_keywords` (specific names,
+acronyms, methods) and `hl_keywords` (themes). LightRAG's first query step is
+an LLM call that extracts those keywords from the question. When the client
+supplies them, that call is skipped, so retrieval costs nothing on the
+provider account and keeps working when the server's LLM is unavailable (an
+expired login, a spending cap). The client model then writes the answer from
+the returned entities, relations and chunks. `query_knowledge_graph` is still
+there when an answer written by the server's LLM is enough.
+
+When LightRAG fails it answers HTTP 500 with only an error id; the MCP server
+looks that id up in `server.log` and returns the cause, with what to do about
+it (`ant auth login`, spending cap, rate limit), instead.
+
+### Claude Code skills
+
+```bash
+zotrag mcp install-skill                    # ~/.claude/skills/zotero-lightrag (--scope project: .claude/skills)
+```
+
+The `zotero-lightrag` skill (`src/zotero_lightrag/skills/`) teaches Claude
+Code the workflow: retrieve with keywords, check connections in the graph
+before asserting them, verify against the paper, cite with Zotero keys, and
+what each error means. It never overwrites a copy you changed; after upgrading
+zotrag, `--force` replaces it.
+
+It pairs with the `zotero-cli` skill, which reads the library directly
+(metadata, page ranges, notes, annotations): the attachment key at the end of
+every source file name is what `zotero-cli read KEY --start-page N` takes.
+`zotero-cli` and its skill belong to the separate
+[zotero-mcp](https://github.com/54yyyu/zotero-mcp) project and are installed
+from there rather than copied here, so they stay in step with the CLI they
+describe:
+
+```bash
+uv tool install zotero-mcp-server               # zotero-cli and zotero-mcp
+zotero-mcp install-skill --target claude-user   # ~/.claude/skills/zotero-cli
+```
 
 ## Development
 
@@ -410,8 +513,9 @@ src/zotero_lightrag/
   sync.py       find new attachments, upload them
   backup.py     instance <-> one .tar.gz, for another machine
   lightrag.py   server process control + REST client
-  server.py     lightrag-server entry point + JSON-mode compatibility fix
-  mcp.py        OpenAPI -> MCP tools, client registration
+  server.py     lightrag-server entry point: ant token renewal, JSON-mode fix
+  mcp.py        OpenAPI -> MCP tools, explained errors, client registration, skill install
   cli.py        the `zotrag` command
-  profiles/     provider / parser .env fragments
+  profiles/     provider / parser / reranker .env fragments
+  skills/       the zotero-lightrag Claude Code skill
 ```

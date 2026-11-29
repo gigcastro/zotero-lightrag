@@ -145,7 +145,12 @@ def test_env_layers_and_rendering(cfg):
 def test_switching_profiles(cfg):
     cfgmod.set_profiles(cfg, {"llm": "claude", "parser": "mineru-local"})
     reloaded = Config.load(cfg.home)
-    assert reloaded.profiles == {"llm": "claude", "embedding": "gemini-vertex", "parser": "mineru-local"}
+    assert reloaded.profiles == {
+        "llm": "claude",
+        "embedding": "gemini-vertex",
+        "parser": "mineru-local",
+        "rerank": "none",
+    }
     env = reloaded.lightrag_env()
     assert env["LLM_BINDING"] == "openai" and env["EMBEDDING_MODEL"] == "gemini-embedding-001"
     assert "mineru" in env["LIGHTRAG_PARSER"] and reloaded.env == {"GOOGLE_CLOUD_PROJECT": "demo"}
@@ -154,6 +159,20 @@ def test_switching_profiles(cfg):
     assert reloaded.ant_references() == {"LLM_BINDING_API_KEY": ""}
     with pytest.raises(ConfigError):
         cfgmod.set_profiles(cfg, {"llm": "does-not-exist"})
+
+
+def test_reranker_profiles_and_older_config_files(cfg):
+    env = cfg.lightrag_env()
+    assert env["RERANK_BINDING"] == "null" and env["RERANK_BY_DEFAULT"] == "false"
+    # A config.toml written before the rerank kind existed: default, then switchable.
+    text = cfg.config_file.read_text()
+    cfg.config_file.write_text(text.replace('rerank = "none"\n', ""))
+    old = Config.load(cfg.home)
+    assert old.profiles["rerank"] == "none"
+    cfgmod.set_profiles(old, {"rerank": "llama-cpp"})
+    env = Config.load(cfg.home).lightrag_env()
+    assert env["RERANK_BINDING"] == "cohere" and env["RERANK_BINDING_HOST"].endswith("/v1/rerank")
+    assert env["RERANK_BY_DEFAULT"] == "true"
 
 
 def test_ant_credentials(cfg, monkeypatch):
@@ -183,33 +202,73 @@ def test_ant_credentials(cfg, monkeypatch):
     assert "LLM_BINDING_API_KEY" not in cfg.ant_references()
 
 
-def test_token_renewal(cfg, monkeypatch):
+def test_server_renews_ant_tokens_in_place(tmp_path, monkeypatch):
+    import asyncio
+    import json
     import time
 
-    from zotero_lightrag import lightrag
+    from zotero_lightrag import server
 
-    restarts, active, fresh = [], [0], [None]
-    monkeypatch.setattr(lightrag, "server_pid", lambda cfg: 123)
-    monkeypatch.setattr(lightrag, "stop_server", lambda cfg: restarts.append("stop"))
-    monkeypatch.setattr(lightrag, "start_server", lambda cfg: restarts.append("start"))
-    monkeypatch.setattr(Config, "resolve_ant_credentials", lambda self: ({}, fresh[0]))
-    client = type("FakeClient", (), {"active_documents": lambda self: active[0]})()
+    now = time.time()
+    issued = {"": ("tok-1", now + 8 * 3600)}  # what `ant auth print-credentials` would answer
+    fetches = []
 
-    assert not lightrag.renew_credentials(cfg, client)  # no ant token: nothing to renew
-    now = int(time.time())
-    cfg.token_expiry_file.write_text(str(now + 8 * 3600))
-    assert not lightrag.renew_credentials(cfg, client)  # far from expiry
-    cfg.token_expiry_file.write_text(str(now + 600))
-    fresh[0] = now + 600
-    assert not lightrag.renew_credentials(cfg, client)  # ant has no newer token yet
-    fresh[0] = now + 8 * 3600
-    active[0] = 3
-    assert not lightrag.renew_credentials(cfg, client)  # busy: never interrupt the pipeline
-    active[0] = 0
-    assert lightrag.renew_credentials(cfg, client) and restarts == ["stop", "start"]
-    cfg.token_expiry_file.write_text(str(now - 60))
-    fresh[0] = now - 60
-    assert lightrag.renew_credentials(cfg, client)  # expired: restart regardless
+    def fetch(profile):
+        fetches.append(profile)
+        if isinstance(issued[profile], Exception):
+            raise issued[profile]
+        return issued[profile]
+
+    expiry_file = tmp_path / "server.token-expires"
+    env = {
+        "ZOTRAG_ANT_REFS": json.dumps({"LLM_BINDING_API_KEY": ""}),
+        "ZOTRAG_ANT_EXPIRES": str(int(now + 8 * 3600)),
+        "ZOTRAG_TOKEN_EXPIRY_FILE": str(expiry_file),
+        "LLM_BINDING_API_KEY": "tok-1",
+    }
+    assert server.AntTokens.from_env({}) is None  # no `ant:` setting: nothing to wrap
+    tokens = server.AntTokens.from_env(env)
+    tokens._fetch = fetch
+
+    calls, rejected = [], set()
+
+    async def complete(model, prompt, **kwargs):
+        calls.append(kwargs["api_key"])
+        if kwargs["api_key"] in rejected:
+            raise type("AuthenticationError", (Exception,), {"status_code": 401})("Error code: 401")
+        return "ok"
+
+    wrapped = server.renew_ant_tokens(complete, tokens)
+
+    def ask(api_key="tok-1"):
+        calls.clear()
+        return asyncio.run(wrapped("model", "p", api_key=api_key))
+
+    # Far from expiry: the token is used as is, `ant` is not asked.
+    assert ask() == "ok" and calls == ["tok-1"] and fetches == []
+    # Other keys (another provider, an API key) pass through untouched.
+    assert ask("sk-other") == "ok" and calls == ["sk-other"] and fetches == []
+    # Close to expiry: renewed first, recorded, and the role's old token still maps.
+    tokens._current[""] = ("tok-1", now + 60)
+    issued[""] = ("tok-2", now + 8 * 3600)
+    assert ask() == "ok" and calls == ["tok-2"] and expiry_file.read_text() == str(int(now + 8 * 3600))
+    # A 401 forces a renewal and one retry.
+    rejected.add("tok-2")
+    issued[""] = ("tok-3", now + 9 * 3600)
+    assert ask() == "ok" and calls == ["tok-2", "tok-3"]
+    # When `ant` has nothing newer, the 401 surfaces and `ant` is left alone for a while.
+    rejected.add("tok-3")
+    with pytest.raises(Exception, match="401"):
+        ask()
+    count = len(fetches)
+    with pytest.raises(Exception, match="401"):
+        ask()
+    assert len(fetches) == count
+    # A broken login is logged, not raised from the renewal itself.
+    tokens._next_try.clear()
+    issued[""] = ConfigError("No `ant` credentials")
+    with pytest.raises(Exception, match="401"):
+        ask()
 
 
 def test_every_builtin_profile_parses(cfg):
@@ -615,3 +674,46 @@ def test_json_object_rejected_by_the_endpoint_is_retried_without_it(monkeypatch)
     # Any other failure is not swallowed.
     with pytest.raises(ValueError):
         ask("broken", base_url="https://lenient", response_format=json_object)
+
+
+# -------------------------------------------------------------------- mcp
+
+
+def test_mcp_errors_carry_their_cause_from_the_server_log(tmp_path):
+    from zotero_lightrag import mcp
+
+    log = tmp_path / "server.log"
+    log.write_text(
+        "INFO: something\n"
+        "ERROR: Error processing data query: Error code: 401 - OAuth access token has expired.\n"
+        "Traceback (most recent call last):\n"
+        '  File "x.py", line 1, in f\n'
+        "openai.AuthenticationError: Error code: 401\n"
+        "ERROR: Returning HTTP 500 to client [error_id=574ded4ce0dc] (AuthenticationError)\n"
+        "ERROR: Error processing query: Error code: 400 - You have reached your specified API usage limits.\n"
+        "ERROR: Returning HTTP 500 to client [error_id=506a7af605f5] (BadRequestError)\n"
+    )
+    body = '{"detail": "Internal server error (error_id: %s)"}'
+    auth = mcp.explain_error(body % "574ded4ce0dc", log, "/query/data")
+    assert "401 - OAuth access token has expired" in auth and "ant auth login" in auth
+    assert "hl_keywords and ll_keywords" in auth
+    cap = mcp.explain_error(body % "506a7af605f5", log, "/query")
+    assert "usage limits" in cap and "waiting will not help" in cap and "retrieve_context" in cap
+    assert mcp.explain_error(body % "000000000000", log) is None  # not in the log
+    assert mcp.explain_error('{"detail": "Not found"}', log) is None  # no error id
+    assert mcp.explain_error(body % "574ded4ce0dc", tmp_path / "missing.log") is None
+
+
+def test_skill_install_never_clobbers(tmp_path):
+    from zotero_lightrag import mcp
+
+    message = mcp.install_skill("project", tmp_path)
+    skill = tmp_path / ".claude" / "skills" / "zotero-lightrag" / "SKILL.md"
+    assert "Installed" in message and skill.read_text().startswith("---\nname: zotero-lightrag\n")
+    assert "up to date" in mcp.install_skill("project", tmp_path)
+    skill.write_text("my own edits")
+    with pytest.raises(LightRAGError, match="--force"):
+        mcp.install_skill("project", tmp_path)
+    assert skill.read_text() == "my own edits"
+    mcp.install_skill("project", tmp_path, force=True)
+    assert skill.read_text().startswith("---\nname: zotero-lightrag\n")

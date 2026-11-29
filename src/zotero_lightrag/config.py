@@ -13,7 +13,7 @@ knowledge graph::
 
 LightRAG itself is configured only through ``.env``. That file is assembled
 from *profiles*: small ``.env`` fragments, one per concern (LLM provider,
-embedding provider, parser), so switching provider is a one-word change.
+embedding provider, parser, reranker), so switching provider is a one-word change.
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-PROFILE_KINDS = ("llm", "embedding", "parser")
-DEFAULT_PROFILES = {"llm": "gemini-vertex", "embedding": "gemini-vertex", "parser": "legacy"}
+PROFILE_KINDS = ("llm", "embedding", "parser", "rerank")
+DEFAULT_PROFILES = {"llm": "gemini-vertex", "embedding": "gemini-vertex", "parser": "legacy", "rerank": "none"}
 
 CONFIG_TEMPLATE = """\
 # zotero-lightrag instance configuration.
@@ -57,6 +57,7 @@ added_after = ""
 llm = "{llm}"
 embedding = "{embedding}"
 parser = "{parser}"
+rerank = "{rerank}"
 
 [env]
 # Any LightRAG server setting; these override the profiles.
@@ -340,6 +341,7 @@ def init_instance(
     force: bool = False,
 ) -> Config:
     home = home.expanduser().resolve()
+    profiles = {**DEFAULT_PROFILES, **profiles}
     path = home / "config.toml"
     if path.exists() and not force:
         raise ConfigError(f"{path} already exists (use --force to overwrite it).")
@@ -447,7 +449,9 @@ def set_profiles(cfg: Config, changes: dict[str, str]) -> None:
     for kind, name in changes.items():
         read_profile(kind, name, cfg.home)
         text, count = re.subn(rf'(?m)^{kind}\s*=\s*".*"$', f'{kind} = "{name}"', text, count=1)
+        if not count:  # a kind added after this config.toml was written, e.g. rerank
+            text, count = re.subn(r"(?m)^\[profiles\][^\n]*$", lambda m: f'{m.group(0)}\n{kind} = "{name}"', text, count=1)
         if not count:
-            raise ConfigError(f"No `{kind} = ...` line under [profiles] in {cfg.config_file}")
+            raise ConfigError(f"No [profiles] table in {cfg.config_file}")
         cfg.profiles[kind] = name
     cfg.config_file.write_text(text)

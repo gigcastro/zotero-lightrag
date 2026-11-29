@@ -78,6 +78,7 @@ def init(
         "embedding"
     ],
     parser: Annotated[str, typer.Option(help="Document parser profile.")] = cfgmod.DEFAULT_PROFILES["parser"],
+    rerank: Annotated[str, typer.Option(help="Reranker profile.")] = cfgmod.DEFAULT_PROFILES["rerank"],
     set_: Annotated[list[str], typer.Option("--set", help="LightRAG setting KEY=VALUE (repeatable).")] = [],
     zotero_dir: Annotated[Optional[Path], typer.Option(help="Zotero data directory.")] = None,
     force: Annotated[bool, typer.Option(help="Overwrite an existing config.toml.")] = False,
@@ -85,13 +86,13 @@ def init(
     """Create an instance: config.toml plus the generated LightRAG .env."""
     cfg = cfgmod.init_instance(
         _home or cfgmod.default_home(),
-        {"llm": llm, "embedding": embedding, "parser": parser},
+        {"llm": llm, "embedding": embedding, "parser": parser, "rerank": rerank},
         _pairs(set_),
         zotero_dir,
         force,
     )
     out.print(f"Instance created in [bold]{cfg.home}[/bold]")
-    out.print(f"  profiles: llm={llm} embedding={embedding} parser={parser}")
+    out.print(f"  profiles: llm={llm} embedding={embedding} parser={parser} rerank={rerank}")
     if missing := cfg.missing_required():
         out.print(f"[yellow]Still required:[/yellow] {', '.join(missing)} -> \\[env] in {cfg.config_file}")
     out.print("Next: `zotrag doctor`, then `zotrag server start` and `zotrag sync --dry-run`.")
@@ -182,12 +183,14 @@ def config_use(
     llm: Annotated[Optional[str], typer.Option()] = None,
     embedding: Annotated[Optional[str], typer.Option()] = None,
     parser: Annotated[Optional[str], typer.Option()] = None,
+    rerank: Annotated[Optional[str], typer.Option()] = None,
 ):
     """Switch provider profiles, e.g. `zotrag config use --llm claude`."""
     cfg = _cfg()
-    changes = {k: v for k, v in {"llm": llm, "embedding": embedding, "parser": parser}.items() if v}
+    chosen = {"llm": llm, "embedding": embedding, "parser": parser, "rerank": rerank}
+    changes = {k: v for k, v in chosen.items() if v}
     if not changes:
-        raise ConfigError("Nothing to change: pass --llm, --embedding and/or --parser.")
+        raise ConfigError("Nothing to change: pass --llm, --embedding, --parser and/or --rerank.")
     cfgmod.set_profiles(cfg, changes)
     out.print(f"Profiles now: {cfg.profiles}")
     _after_change(cfg)
@@ -273,6 +276,14 @@ def doctor():
         except httpx.HTTPError:
             up = False
         check("mineru service", up, endpoint if up else f"{endpoint} not answering (scripts/setup-mineru.sh start)")
+    if env.get("RERANK_BINDING", "null") != "null" and (endpoint := env.get("RERANK_BINDING_HOST", "")):
+        url = httpx.URL(endpoint)
+        if url.host in ("127.0.0.1", "localhost", "::1"):
+            try:
+                up = httpx.get(str(url.copy_with(path="/health", query=None)), timeout=5).status_code == 200
+            except httpx.HTTPError:
+                up = False
+            check("reranker", up, endpoint if up else f"{endpoint} not answering (scripts/setup-reranker.sh start)")
     client = Client(cfg)
     if client.alive():
         health = client.health()
@@ -286,8 +297,10 @@ def doctor():
             hours = (expires - time.time()) / 3600
             check(
                 "server token",
-                hours > 0,
-                f"expires in {hours:.1f}h" if hours > 0 else "expired: `zotrag server restart` (or `zotrag retry`)",
+                True,  # the server renews it itself; the "ant login" check says whether it can
+                f"expires in {hours:.1f}h, renewed by the server before then"
+                if hours > 0
+                else "expired while idle: the server renews it from the `ant` login on its next LLM call",
             )
     else:
         check("server", lightrag.server_pid(cfg) is None, "not running (`zotrag server start`)")
@@ -421,14 +434,6 @@ _ACCOUNT_HINT = (
 )
 
 
-def _renew(cfg: Config, client: Client) -> bool:
-    """Restart an idle server whose `ant` access token is about to expire."""
-    if lightrag.renew_credentials(cfg, client):
-        out.log("Renewed the Anthropic access token from the `ant` login (server restarted).")
-        return True
-    return False
-
-
 def _report(result: syncmod.SyncResult, dry_run: bool) -> None:
     verb = "would upload" if dry_run else "uploaded"
     for attachment in result.uploaded:
@@ -468,7 +473,6 @@ def sync(
     client = None if (dry_run or mark_skipped) else Client(cfg)
     if client:
         client.health()  # fail early when the server is down
-        _renew(cfg, client)
     cap = None if all_ else (limit if limit is not None else cfg.sync_limit)
     result = syncmod.sync(cfg, state, client, cap, collection, dry_run, mark_skipped, item)
     _report(result, dry_run)
@@ -508,8 +512,6 @@ def watch(
                 out.log("paused")
             elif syncmod.busy(client):
                 out.log(f"LightRAG still processing ({client.active_documents()} documents queued or running)")
-            elif _renew(cfg, client):
-                pass  # failed documents and new ones are handled next cycle, with the new token
             elif failed := syncmod.retryable_failures(state, client):
                 # The provider is refusing calls: finish these before adding more.
                 client.reprocess_failed()
@@ -544,7 +546,6 @@ def resume():
     cfg = _cfg()
     cfg.pause_file.unlink(missing_ok=True)
     client = Client(cfg)
-    _renew(cfg, client)
     out.print(f"Resumed. {client.reprocess_failed().get('message', '')}")
 
 
@@ -574,7 +575,6 @@ def retry(
     cfg = _cfg()
     client = Client(cfg)
     if not wait:
-        _renew(cfg, client)
         out.print(client.reprocess_failed().get("message", ""))
         return
     state = State(cfg.state_file)
@@ -598,7 +598,6 @@ def retry(
             if cfg.pause_file.exists():
                 out.log("Ingestion is paused (`zotrag resume`); stopping.")
                 return
-            _renew(cfg, client)
             client.reprocess_failed()
             out.log(f"round {round_}/{rounds}: re-queued {len(failed)} documents")
             time.sleep(interval)  # let LightRAG pick them up before polling again
@@ -717,3 +716,15 @@ def mcp_install(
 ):
     """Register the MCP server with a client."""
     out.print(mcpmod.install(_cfg(), client, scope, directory.resolve(), write))
+    if client == "claude-code":
+        out.print(f"Also teach Claude how to use it: `zotrag mcp install-skill --scope {scope}`.")
+
+
+@mcp_app.command("install-skill")
+def mcp_install_skill(
+    scope: Annotated[str, typer.Option(help="user (~/.claude/skills) or project (.claude/skills).")] = "user",
+    directory: Annotated[Path, typer.Option("--dir", help="Project directory for --scope project.")] = Path("."),
+    force: Annotated[bool, typer.Option(help="Replace a copy that differs (e.g. after upgrading).")] = False,
+):
+    """Install the zotero-lightrag Claude Code skill: how to query the graph well."""
+    out.print(mcpmod.install_skill(scope, directory.resolve(), force))

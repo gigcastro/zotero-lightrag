@@ -8,6 +8,7 @@ an instance directory and calls its documented HTTP API.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -69,8 +70,16 @@ def start_server(cfg: Config, wait: float = 120.0) -> int:
     for key in ("INPUT_DIR", "WORKING_DIR"):
         Path(env[key]).mkdir(parents=True, exist_ok=True)
     # `ant:` settings: fresh tokens through the process environment, which
-    # LightRAG prefers over .env (load_dotenv(override=False)).
+    # LightRAG prefers over .env (load_dotenv(override=False)), plus what the
+    # server needs to renew them itself (server.AntTokens).
     credentials, expires = cfg.resolve_ant_credentials()
+    if credentials:
+        credentials = {
+            **credentials,
+            "ZOTRAG_ANT_REFS": json.dumps(cfg.ant_references()),
+            "ZOTRAG_ANT_EXPIRES": str(int(expires)) if expires else "",
+            "ZOTRAG_TOKEN_EXPIRY_FILE": str(cfg.token_expiry_file),
+        }
     with open(cfg.log_file, "ab") as log:
         # LightRAG reads .env from its working directory; the instance home is it.
         # Not the lightrag-server script itself: see server.py for what it adds.
@@ -119,40 +128,12 @@ def stop_server(cfg: Config, wait: float = 60.0) -> bool:
     return True
 
 
-# Renew this long before expiry: a document started just before the restart
-# must still finish its LLM calls with the old token.
-TOKEN_RENEW_MARGIN = 2 * 3600
-
-
 def token_expires(cfg: Config) -> float | None:
     """Expiry of the `ant` access token the running server holds, if any."""
     try:
         return float(cfg.token_expiry_file.read_text().strip())
     except (FileNotFoundError, ValueError):
         return None
-
-
-def renew_credentials(cfg: Config, client: "Client", margin: float = TOKEN_RENEW_MARGIN) -> bool:
-    """Restart an idle server whose `ant` access token expires within ``margin``
-    seconds, so it gets a fresh one. Returns True when it restarted.
-
-    Only when nothing is being processed: a restart interrupts the pipeline.
-    A token that expired mid-batch shows up as documents FAILED with HTTP 401,
-    which `retry` and `watch` re-queue after this has renewed the token.
-    """
-    expires = token_expires(cfg)
-    if expires is None or time.time() < expires - margin or server_pid(cfg) is None:
-        return False
-    if client.active_documents():
-        return False
-    # `ant` refreshes only near expiry; until it hands out a newer token a
-    # restart would only reload the same one.
-    _, fresh = cfg.resolve_ant_credentials()
-    if fresh is not None and fresh <= expires and time.time() < expires:
-        return False
-    stop_server(cfg)
-    start_server(cfg)
-    return True
 
 
 def _gone(pid: int) -> bool:
