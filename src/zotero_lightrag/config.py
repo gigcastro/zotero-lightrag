@@ -92,6 +92,11 @@ def _profile_root():
     return resources.files("zotero_lightrag") / "profiles"
 
 
+def prompt_dir() -> Path:
+    """The packaged LightRAG prompt files (PROMPT_DIR): entity_type/*.yml."""
+    return Path(str(resources.files("zotero_lightrag") / "prompts"))
+
+
 def available_profiles(home: Path | None = None) -> dict[str, list[str]]:
     """Built-in profiles plus any ``<home>/profiles/<kind>/<name>.env``."""
     found: dict[str, list[str]] = {}
@@ -269,6 +274,9 @@ class Config:
         merged.setdefault("INPUT_DIR", str(self.home / "inputs"))
         merged.setdefault("WORKING_DIR", str(self.home / "rag_storage"))
         merged.setdefault("LOG_DIR", str(self.home))
+        # Extraction prompt profiles (ENTITY_TYPE_PROMPT_FILE) ship with the
+        # package; LightRAG resolves them under PROMPT_DIR/entity_type/.
+        merged.setdefault("PROMPT_DIR", str(prompt_dir()))
         return merged
 
     def ant_references(self) -> dict[str, str]:

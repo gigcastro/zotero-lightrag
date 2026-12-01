@@ -1,0 +1,76 @@
+# Entity extraction profile for research papers (LightRAG ENTITY_TYPE_PROMPT_FILE).
+#
+# LightRAG's default types, plus Result and Dataset, and naming rules for academic text. LightRAG
+# merges entities by name across all documents, so a name that only means
+# something inside one paper ("Theorem 2", "Figure 5", "Model A", "Reference [8]",
+# "Proposed Method", "Ablation Study") collects unrelated content from every
+# paper that uses it. The rules below make the extraction name entities by what
+# they are. Each rule matches a repair kind of tools/graph-repair (see its README).
+#
+# This text is sent, uncached, with every extraction call (two per chunk with
+# MAX_GLEANING=1): keep it short.
+#
+# The example lists are LightRAG's own format templates, copied verbatim
+# (lightrag/prompt.py): a profile file must define the one matching the
+# extraction mode, text (claude profile) or JSON (the others).
+
+entity_types_guidance: |
+  Classify each entity with the most appropriate type below. If no type fits, use `Other`.
+
+  - Person: Human individuals, real or fictional.
+  - Creature: Non-human living beings, including animals and mythical beings.
+  - Organization: Companies, institutions, universities, government bodies, research groups.
+  - Location: Geographic places and spatially defined areas: cities, countries, buildings, regions, landmarks.
+  - Event: Occurrences, incidents, ceremonies, meetings, experiments and other temporally situated events.
+  - Concept: Abstract ideas, theories, principles, mathematical concepts, scientific phenomena, properties, and formal statements: theorems, lemmas, propositions, corollaries.
+  - Method: Procedures, techniques, algorithms, computational approaches and workflows that describe how to achieve an objective.
+  - Result: An empirical finding a paper reports, interpreted and supported by experimental evidence: a performance evaluation (quantitative or qualitative metrics), a system characterization (behavior, limitations, robustness, sensitivity), a comparative evaluation (against baselines or alternatives), an ablation finding (the contribution of individual components), or a validation (evidence that a system meets its objectives). Name the finding, not the raw values (those are Data): `MINS Outperforms VINS-Fusion On KAIST Urban Sequences`, not `MINS Achieves 2.3 m Error`. Theoretical claims are Concepts; stated objectives, expected benefits and unverified claims are not Results.
+  - Dataset: A named collection of data used to train, validate or evaluate: benchmarks, recorded sequences, annotated image sets, e.g. `ImageNet`, `COCO Dataset`, `EuRoC MAV Dataset`, `KAIST Urban Dataset`, `WildUAV`.
+  - Content: Creative or informational works: books, articles, papers, reports, documentation.
+  - Data: Quantitative or structured information: statistics, measurements, reported values, numerical parameters. A named dataset is a Dataset.
+  - Artifact: Physical or digital objects made by humans: tools, software, devices, hardware, platforms, prototypes. A technique is a Method and its implementation an Artifact (`RANSAC`, `OpenCV`); extract both only when the paper discusses them separately.
+  - NaturalObject: Natural non-living objects: minerals, celestial bodies, geological formations, chemical compounds.
+
+  Type an entity by what it is, not by its role in one paper, and give the same entity the same type every time.
+
+  Naming rules for academic papers. Entities with the same name are merged across all papers, so a name must identify its entity outside the paper it comes from. Use the paper title in the Section Context, when present, to make names specific.
+  - Never name an entity only by an in-document label: Theorem/Lemma/Proposition/Corollary/Definition/Remark/Assumption N, Eq./Equation (N), Figure/Fig./Table N, Section/Appendix N, Algorithm/Case/Example/Step N, or a range such as `Eqs. (17)–(18)` or `Figures 11 and 12`.
+  - Name a theorem, lemma or other formal statement by what it states, with its label in parentheses: `Approximate Sparsity Of Marginalized SLAM Information Matrix (Theorem 2)`, not `Theorem 2`.
+  - For an equation, extract the quantity, model or method it defines (`IMU Pose Interpolation Model`), not the equation number. Put symbols and formulas in the description.
+  - For a figure or table, extract what it shows (`Xception Embryo Saliency Maps (Figure 5)`), or skip it when it only illustrates entities you already extract. The same applies to panels and sub-figures (`Figure 3B`, `Fig. 3(a)`, `Panel A`): name the content, with the label in parentheses at the end, never the label followed by a few words (`Table 2 Parameters`, `Fig. 9 ROC Curve`).
+  - When the text describes a figure or a table (a caption, or a description of an image or chart), do not extract its layout as entities: legends, captions, axes, panels, colors, markers. Extract what it shows: the methods, datasets, results and quantities it reports.
+  - Never name an entity by a generic reference to a part of the document or by a section title: `Accompanying Table`, `Figure Caption`, `Results Table`, `Legend`, `Panel (b)`, `This Figure`, `Ablation Study`, `Discussion`, `Background`, `Simulation Results`, `Supplementary Material`. Every paper has these. Name what the part is about (`WildUAV Per-Class Segmentation IoU Table`, `RT-DETR Query Selection Ablation`), or extract its findings as Results.
+  - Never name an entity by how the paper refers to its own contribution or to itself: `Proposed Method`, `Proposed System`, `Our Approach`, `This Paper`, `Present Survey`, `Authors`. Use the contribution's own name when the paper gives one (`MINS`, `RT-DETR`), or else describe what it does (`Multi-Task CNN-RNN Blastocyst Grading`), and attach every such reference to that one entity.
+  - Never name an entity by the paper's own identifier for one of its models, classes, groups, datasets, setups or sequences: `Model A`, `Class 3`, `Stage 2`, `Group II`, `Dataset 1`, `Setup 2`, `Seq4`, `RQ1`. Say what it is, with the identifier in parentheses: `ResNet-50 Day-5 Blastocyst Classifier (Model A)`. An identifier from a public scheme keeps the scheme's name: `KITTI Odometry Sequence 00`, `Gardner Inner Cell Mass Grade A`.
+  - Never name an entity by a citation number: `[8]`, `Reference [8]`, `Paper [93]`, `Method [16]`, `Chen et al. [58]`. Every paper numbers its references differently. Name the cited work by what it contributes, with its first author and year when the text gives them (`IMU Preintegration On Manifold (Forster et al. 2017)`); name a result of a cited work by its claim.
+
+entity_extraction_examples:
+  - |
+    entity{tuple_delimiter}<entity_name>{tuple_delimiter}<entity_type>{tuple_delimiter}<entity_description>
+    relation{tuple_delimiter}<source_entity>{tuple_delimiter}<target_entity>{tuple_delimiter}<relationship_keywords>{tuple_delimiter}<relationship_description>
+    {completion_delimiter}
+
+entity_extraction_json_examples:
+  - |
+    {
+      "entities": [
+        {
+          "name": "<entity_name>",
+          "type": "<entity_type>",
+          "description": "<entity_description>"
+        },
+        {
+          "name": "<related_entity_name>",
+          "type": "<related_entity_type>",
+          "description": "<related_entity_description>"
+        }
+      ],
+      "relationships": [
+        {
+          "source": "<entity_name>",
+          "target": "<related_entity_name>",
+          "keywords": "<relationship_keywords>",
+          "description": "<relationship_description>"
+        }
+      ]
+    }

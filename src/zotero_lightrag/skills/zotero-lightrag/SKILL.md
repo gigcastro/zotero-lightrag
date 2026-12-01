@@ -19,7 +19,11 @@ and relations extracted from the papers, plus the papers' text chunks.
 2. **Read what came back.** `data.chunks` is the evidence; `data.entities` and
    `data.relationships` show what the graph connects; `data.references` lists
    the source files. A file name ends with the Zotero attachment key in
-   parentheses: `Lee et al. 2023 - MINS ... (RPA22LAE).pdf`.
+   parentheses: `Lee et al. 2023 - MINS ... (RPA22LAE).pdf`. Theorems, lemmas,
+   equations, figures and tables are named by what they state, with paper and
+   label: `Approximate Sparsity Of ... (Frese 2005, Theorem 2)`. To find one
+   by its label, use `search_entities` with the label and author, e.g.
+   `Frese 2005, Theorem 2`.
 3. **Check connections explicitly** when the question asks how two things
    relate: `search_entities` for the exact names, then `get_entity_subgraph`.
    If the only path runs through generic nodes (IMU, Marginalization), the

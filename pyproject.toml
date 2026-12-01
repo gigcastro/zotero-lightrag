@@ -27,4 +27,4 @@ zotrag = "zotero_lightrag.cli:run"
 packages = ["src/zotero_lightrag"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "tools/graph-repair/tests"]

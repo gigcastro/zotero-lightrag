@@ -161,6 +161,27 @@ def test_switching_profiles(cfg):
         cfgmod.set_profiles(cfg, {"llm": "does-not-exist"})
 
 
+def test_paper_extraction_prompt_loads_through_lightrag(cfg, monkeypatch):
+    from lightrag.prompt import PROMPTS, resolve_entity_extraction_prompt_profile
+
+    env = cfg.lightrag_env()
+    assert env["ENTITY_TYPE_PROMPT_FILE"] == "zotero-papers.yml"
+    assert (Path(env["PROMPT_DIR"]) / "entity_type" / "zotero-papers.yml").is_file()
+    monkeypatch.setenv("PROMPT_DIR", env["PROMPT_DIR"])
+    addon = {"entity_type_prompt_file": env["ENTITY_TYPE_PROMPT_FILE"]}
+    for use_json in (False, True):  # claude profile: text; the others: JSON
+        profile = resolve_entity_extraction_prompt_profile(addon, use_json)
+        assert "Never name an entity only by an in-document label" in profile["entity_types_guidance"]
+        assert "Never name an entity by a citation number" in profile["entity_types_guidance"]
+        assert "- Method: Procedures, techniques, algorithms, computational approaches" in profile["entity_types_guidance"]
+        assert "- Result: An empirical finding a paper reports" in profile["entity_types_guidance"]
+        assert "formal statements: theorems, lemmas, propositions, corollaries" in profile["entity_types_guidance"]
+        assert "- Dataset: A named collection of data" in profile["entity_types_guidance"]
+    # The format templates are LightRAG's own, unchanged.
+    assert profile["entity_extraction_examples"] == [e.rstrip() for e in PROMPTS["entity_extraction_examples"]]
+    assert profile["entity_extraction_json_examples"] == [e.rstrip() for e in PROMPTS["entity_extraction_json_examples"]]
+
+
 def test_reranker_profiles_and_older_config_files(cfg):
     env = cfg.lightrag_env()
     assert env["RERANK_BINDING"] == "null" and env["RERANK_BY_DEFAULT"] == "false"

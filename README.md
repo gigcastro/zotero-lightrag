@@ -372,6 +372,41 @@ LightRAG falls back to the unreranked order. The number of candidates follows
 `RELATED_CHUNK_NUMBER` (chunks per entity or relation, default 5). To use a
 CUDA build instead, point the script at it with `LLAMA_SERVER=`.
 
+### Entity names in papers
+
+LightRAG identifies an entity by its name, and papers reuse names that only
+mean something inside the paper: every paper has a "Theorem 2", an "Eq. (7)",
+a "Figure 5", a "Model A", a "Reference [8]", a "Proposed Method", an
+"Ablation Study". An entity with such a name merges unrelated content from
+every paper that uses it, and links those papers through it.
+
+zotrag sets LightRAG's `ENTITY_TYPE_PROMPT_FILE` to `zotero-papers.yml`
+(in `src/zotero_lightrag/prompts/entity_type/`). The file keeps LightRAG's
+default entity types and format templates. It adds two types, `Result` (empirical
+findings: performance, comparative and ablation evaluations, system
+characterization, validation; theorems and lemmas stay `Concept`) and
+`Dataset` (named benchmarks and recorded sequences), and rules for academic
+text:
+- name a result by what it states, with its label in parentheses, e.g.
+  `Approximate Sparsity Of Marginalized SLAM Information Matrix (Theorem 2)`;
+- extract what an equation defines rather than its number;
+- extract what a figure or table shows, or skip it, and never its layout
+  (legends, captions, axes, colour bars);
+- name the paper's own models, classes, datasets and sequences by what they
+  are (`ResNet-50 Day-5 Blastocyst Classifier (Model A)`), and a cited work by
+  what it contributes and its authors, never by its citation number;
+- no self-references ("Proposed Method", "Present Survey") and no section
+  titles ("Ablation Study", "Discussion") as names.
+
+The file affects only new extractions. It changes the extraction prompt, so
+documents ingested from now on miss the LLM cache of earlier extractions.
+
+An existing graph is repaired from outside LightRAG with
+[tools/graph-repair](tools/graph-repair/README.md). It finds these entities
+and has a strong model name each paper's part, e.g.
+`... (Frese 2005, Theorem 2)` or `... (Yang et al. 2023, Lemma 4)`. It then
+splits them through LightRAG's own graph functions, offline, saving once.
+
 ## Moving an instance to another machine
 
 ```bash
@@ -517,5 +552,7 @@ src/zotero_lightrag/
   mcp.py        OpenAPI -> MCP tools, explained errors, client registration, skill install
   cli.py        the `zotrag` command
   profiles/     provider / parser / reranker .env fragments
+  prompts/      LightRAG prompt files (PROMPT_DIR): the paper extraction profile
   skills/       the zotero-lightrag Claude Code skill
+tools/graph-repair/   one-off repair of label-only entities in an existing graph
 ```
