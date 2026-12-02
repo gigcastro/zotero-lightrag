@@ -206,7 +206,9 @@ as `QUERY_LLM_MODEL` or `KEYWORD_LLM_MODEL` to use a cheaper model for one role.
 ### Claude with your `ant` CLI login
 
 The `claude` profile runs every LLM role (extraction, keywords, answers and
-figure analysis, i.e. the VLM) on `claude-opus-5-5`. `lightrag-server` has no
+figure analysis, i.e. the VLM) on `claude-sonnet-5-5`; a role override in
+`[env]`, such as `QUERY_LLM_MODEL=claude-opus-5-5`, gives one role a stronger
+model. `lightrag-server` has no
 native Anthropic binding (LightRAG ships `lightrag/llm/anthropic.py`, but
 `LLM_BINDING` cannot select it), so the profile uses the `openai` binding
 against Anthropic's OpenAI-compatible endpoint. Chat, images and
